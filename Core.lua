@@ -43,7 +43,8 @@ local DB_DEFAULTS = {
     locked              = true,
     glowWhenNoLifebloom = true,
     warnSound           = true,           -- play a sound shortly before Lifebloom expires
-    warnSeconds         = 4,              -- how many seconds before expiry to alert
+    warnSeconds         = 4,              -- seconds before expiry to alert / Lifebloom red text
+    redThreshold        = 4,              -- seconds before expiry the other HoTs' text turns red
     soundName           = "Sonar Ping",   -- display name / LSM key
     soundID             = 232418,         -- SoundKit id (used when soundIsLSM = false)
     soundIsLSM          = false,          -- true = play an LSM sound via its name
@@ -188,6 +189,24 @@ end
 -- ============================================================
 -- Frame refresh
 -- ============================================================
+local function FormatDur(t)
+    if t >= 60 then
+        return string.format("%dm", math.floor(t / 60 + 0.5))
+    elseif t >= 10 then
+        return string.format("%d", math.floor(t + 0.5))
+    else
+        return string.format("%.1f", t)
+    end
+end
+
+-- Seconds-remaining at which a HoT's duration text turns red. Lifebloom (index 1)
+-- matches the sound threshold; the rest share redThreshold.
+local function HotRedThreshold(index)
+    if index == 1 then return db.warnSeconds or 4 end
+    return db.redThreshold or 4
+end
+
+-- Full refresh (on aura change): icon state, swipe, and stored expiry.
 local function UpdateHots()
     local unit = frame:GetAttribute("unit")
     frame.nameText:SetText((unit and UnitName(unit)) or "")
@@ -199,15 +218,39 @@ local function UpdateHots()
         if aura and aura.isFromPlayerOrPlayerPet then
             iconFrame.icon:SetDesaturated(false)
             iconFrame.icon:SetVertexColor(1, 1, 1)
-            -- Feed the (secret) expiration/duration into the cooldown sink; it
-            -- draws the sweep and countdown numbers without us reading the values.
+            iconFrame.active = true
+            iconFrame.expire = aura.expirationTime
             if iconFrame.cd.SetCooldownFromExpirationTime then
                 iconFrame.cd:SetCooldownFromExpirationTime(aura.expirationTime, aura.duration)
             end
         else
             iconFrame.icon:SetDesaturated(true)
             iconFrame.icon:SetVertexColor(0.4, 0.4, 0.4)
+            iconFrame.active = false
+            iconFrame.expire = nil
             iconFrame.cd:Clear()
+            iconFrame.timeText:SetText("")
+        end
+    end
+end
+
+-- Per-tick: update each active HoT's duration text and recolor it red when low.
+local function UpdateHotTimers()
+    local now = GetTime()
+    for i = 1, #frame.hots do
+        local iconFrame = frame.hots[i]
+        if iconFrame.active and iconFrame.expire then
+            local rem = iconFrame.expire - now
+            if rem > 0 then
+                iconFrame.timeText:SetText(FormatDur(rem))
+                if rem <= HotRedThreshold(i) then
+                    iconFrame.timeText:SetTextColor(1, 0.2, 0.2)
+                else
+                    iconFrame.timeText:SetTextColor(1, 1, 1)
+                end
+            else
+                iconFrame.timeText:SetText("")
+            end
         end
     end
 end
@@ -267,7 +310,7 @@ local function BuildConfig()
     if configFrame then return configFrame end
 
     local f = CreateFrame("Frame", "LifebloomWheelchairConfig", UIParent, "BasicFrameTemplateWithInset")
-    f:SetSize(300, 320)
+    f:SetSize(300, 370)
     f:SetPoint("CENTER")
     f:SetFrameStrata("DIALOG")
     f:SetMovable(true)
@@ -368,6 +411,25 @@ local function BuildConfig()
         SetSliderText(value)
     end)
 
+    -- Red-text threshold for the other HoTs
+    local redSlider = CreateFrame("Slider", "LifebloomWheelchairRedSlider", f, "OptionsSliderTemplate")
+    redSlider:SetPoint("TOPLEFT", slider, "BOTTOMLEFT", 0, -32)
+    redSlider:SetWidth(170)
+    redSlider:SetMinMaxValues(1, 10)
+    redSlider:SetValueStep(1)
+    redSlider:SetObeyStepOnDrag(true)
+    local rName = redSlider:GetName()
+    _G[rName .. "Low"]:SetText("1s")
+    _G[rName .. "High"]:SetText("10s")
+    local function SetRedText(v) _G[rName .. "Text"]:SetText("Other HoTs red at " .. v .. "s") end
+    redSlider:SetValue(db.redThreshold or 4)
+    SetRedText(db.redThreshold or 4)
+    redSlider:SetScript("OnValueChanged", function(self, value)
+        value = math.floor(value + 0.5)
+        db.redThreshold = value
+        SetRedText(value)
+    end)
+
     f:Hide()
     configFrame = f
     return f
@@ -390,7 +452,14 @@ local function CreateHotIcon(parent, index)
     b.cd = CreateFrame("Cooldown", nil, b, "CooldownFrameTemplate")
     b.cd:SetAllPoints(b.icon)
     b.cd:SetDrawEdge(false)
-    b.cd:SetHideCountdownNumbers(false) -- show the cooldown's own countdown text
+    b.cd:SetReverse(true)               -- inverted swipe
+    b.cd:SetHideCountdownNumbers(true)  -- we draw our own (recolorable) text
+
+    -- duration text, parented to the cooldown so it sits above the swipe
+    b.timeText = b.cd:CreateFontString(nil, "OVERLAY")
+    b.timeText:SetFont(DEFAULT_FONT, 13, "OUTLINE")
+    b.timeText:SetPoint("CENTER", b, "CENTER", 0, 0)
+    b.timeText:SetTextColor(1, 1, 1)
 
     if index == 1 then
         b:SetPoint("TOPLEFT", parent, "TOPLEFT", FRAME_PADDING, -(FRAME_PADDING + NAME_HEIGHT))
@@ -466,6 +535,7 @@ local function CreateMainFrame()
             UpdateHots()
             UpdateGlow()
         end
+        UpdateHotTimers()
     end)
 end
 
@@ -554,6 +624,15 @@ SlashCmdList["LBW"] = function(msg)
         else
             print("|cff66ff66LBW|r usage: /lbw warn <seconds 1-30> (current: " ..
                   tostring(db.warnSeconds) .. ")")
+        end
+    elseif cmd == "red" then
+        local n = tonumber(arg)
+        if n and n >= 1 and n <= 30 then
+            db.redThreshold = math.floor(n + 0.5)
+            print("|cff66ff66LBW|r other HoTs red at " .. db.redThreshold .. "s")
+        else
+            print("|cff66ff66LBW|r usage: /lbw red <seconds 1-30> (current: " ..
+                  tostring(db.redThreshold) .. ")")
         end
     elseif cmd == "unit" then
         if not arg or arg == "" or arg:lower() == "player" or arg:lower() == "self" then
