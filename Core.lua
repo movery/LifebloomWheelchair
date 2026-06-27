@@ -41,7 +41,9 @@ local DEFAULT_FONT     = "Fonts\\FRIZQT__.TTF"
 local DB_DEFAULTS = {
     watchName           = nil,    -- nil = self ("player")
     locked              = true,
+    scale               = 1.0,    -- frame scale (keeps the aspect ratio)
     glowWhenNoLifebloom = true,
+    glowWhenExpiring    = true,   -- glow while Lifebloom is in its warning window
     warnSound           = true,           -- play a sound shortly before Lifebloom expires
     warnSeconds         = 4,              -- seconds before expiry to alert / Lifebloom red text
     redThreshold        = 4,              -- seconds before expiry the other HoTs' text turns red
@@ -128,9 +130,29 @@ local function HasLifebloomSomewhere()
     return false
 end
 
+-- Remaining seconds on the player's Lifebloom on the watched unit, or nil.
+-- Reads the live expirationTime like LifebloomTracker, so stacks (no change) and
+-- refreshes (resets it) are handled automatically.
+local function LifebloomRemaining()
+    local unit = frame and frame:GetAttribute("unit")
+    if not unit or not UnitExists(unit) then return nil end
+    local aura = C_UnitAuras.GetUnitAuraBySpellID(unit, LIFEBLOOM_SPELL_ID)
+    if not (aura and aura.isFromPlayerOrPlayerPet and aura.expirationTime) then return nil end
+    return aura.expirationTime - GetTime()
+end
+
+-- True while the watched unit's Lifebloom is within its warning window.
+local function LifebloomExpiring()
+    local rem = LifebloomRemaining()
+    return rem ~= nil and rem > 0 and rem <= (db.warnSeconds or 4)
+end
+
 local function UpdateGlow()
     if not frame then return end
-    if db.glowWhenNoLifebloom and UnitAffectingCombat("player") and not HasLifebloomSomewhere() then
+    local expiring = db.glowWhenExpiring and LifebloomExpiring()
+    local missing = db.glowWhenNoLifebloom and UnitAffectingCombat("player")
+                    and not HasLifebloomSomewhere()
+    if expiring or missing then
         LCG.PixelGlow_Start(frame, nil, nil, nil, nil, nil, nil, nil, false, GLOW_KEY)
     else
         LCG.PixelGlow_Stop(frame, GLOW_KEY)
@@ -157,17 +179,6 @@ local function PlayAlertSound()
     if db.soundID then
         PlaySound(db.soundID, "Master")
     end
-end
-
--- Remaining seconds on the player's Lifebloom on the watched unit, or nil.
--- Reads the live expirationTime like LifebloomTracker, so stacks (no change) and
--- refreshes (resets it) are handled automatically.
-local function LifebloomRemaining()
-    local unit = frame and frame:GetAttribute("unit")
-    if not unit or not UnitExists(unit) then return nil end
-    local aura = C_UnitAuras.GetUnitAuraBySpellID(unit, LIFEBLOOM_SPELL_ID)
-    if not (aura and aura.isFromPlayerOrPlayerPet and aura.expirationTime) then return nil end
-    return aura.expirationTime - GetTime()
 end
 
 -- Called from the throttled loop: fire once when remaining drops within
@@ -272,7 +283,7 @@ local function ApplyWatchedUnit()
 end
 
 -- ============================================================
--- Movement / lock
+-- Movement / lock / scale
 -- ============================================================
 local function ApplyLock()
     if db.locked then
@@ -280,6 +291,10 @@ local function ApplyLock()
     else
         frame:RegisterForDrag("LeftButton")
     end
+end
+
+local function ApplyScale()
+    frame:SetScale(db.scale or 1.0)
 end
 
 local function RestorePosition()
@@ -310,7 +325,7 @@ local function BuildConfig()
     if configFrame then return configFrame end
 
     local f = CreateFrame("Frame", "LifebloomWheelchairConfig", UIParent, "BasicFrameTemplateWithInset")
-    f:SetSize(300, 370)
+    f:SetSize(300, 452)
     f:SetPoint("CENTER")
     f:SetFrameStrata("DIALOG")
     f:SetMovable(true)
@@ -356,14 +371,17 @@ local function BuildConfig()
     MakeCheck(f, "Glow when no Lifebloom out", 16, -126, function() return db.glowWhenNoLifebloom end, function(v)
         db.glowWhenNoLifebloom = v; UpdateGlow()
     end)
-    MakeCheck(f, "Sound before Lifebloom expires", 16, -158, function() return db.warnSound end, function(v)
+    MakeCheck(f, "Glow when Lifebloom expiring", 16, -158, function() return db.glowWhenExpiring end, function(v)
+        db.glowWhenExpiring = v; UpdateGlow()
+    end)
+    MakeCheck(f, "Sound before Lifebloom expires", 16, -190, function() return db.warnSound end, function(v)
         db.warnSound = v
         if v then PlayAlertSound() end
     end)
 
     -- Alert sound picker (built-in + LibSharedMedia sounds)
     local soundLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    soundLabel:SetPoint("TOPLEFT", 14, -190)
+    soundLabel:SetPoint("TOPLEFT", 14, -222)
     soundLabel:SetText("Alert sound:")
 
     local soundButton = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
@@ -428,6 +446,26 @@ local function BuildConfig()
         value = math.floor(value + 0.5)
         db.redThreshold = value
         SetRedText(value)
+    end)
+
+    -- Frame scale (keeps the aspect ratio)
+    local scaleSlider = CreateFrame("Slider", "LifebloomWheelchairScaleSlider", f, "OptionsSliderTemplate")
+    scaleSlider:SetPoint("TOPLEFT", redSlider, "BOTTOMLEFT", 0, -32)
+    scaleSlider:SetWidth(170)
+    scaleSlider:SetMinMaxValues(0.5, 3.0)
+    scaleSlider:SetValueStep(0.05)
+    scaleSlider:SetObeyStepOnDrag(true)
+    local scName = scaleSlider:GetName()
+    _G[scName .. "Low"]:SetText("0.5x")
+    _G[scName .. "High"]:SetText("3x")
+    local function SetScaleText(v) _G[scName .. "Text"]:SetText(string.format("Scale %.2fx", v)) end
+    scaleSlider:SetValue(db.scale or 1.0)
+    SetScaleText(db.scale or 1.0)
+    scaleSlider:SetScript("OnValueChanged", function(self, value)
+        value = math.floor(value * 20 + 0.5) / 20  -- snap to 0.05
+        db.scale = value
+        SetScaleText(value)
+        ApplyScale()
     end)
 
     f:Hide()
@@ -533,8 +571,8 @@ local function CreateMainFrame()
         if self.dirty then
             self.dirty = false
             UpdateHots()
-            UpdateGlow()
         end
+        UpdateGlow()        -- every tick: the expiring window is time-based
         UpdateHotTimers()
     end)
 end
@@ -553,6 +591,7 @@ local function Initialize()
 
     CreateMainFrame()
     RebuildUnitsCache()
+    ApplyScale()
     RestorePosition()
     ApplyLock()
     ApplyWatchedUnit()
@@ -604,7 +643,10 @@ SlashCmdList["LBW"] = function(msg)
         print("|cff66ff66LBW|r lock: " .. tostring(db.locked))
     elseif cmd == "glow" then
         db.glowWhenNoLifebloom = not db.glowWhenNoLifebloom; UpdateGlow()
-        print("|cff66ff66LBW|r glow: " .. tostring(db.glowWhenNoLifebloom))
+        print("|cff66ff66LBW|r glow (no Lifebloom): " .. tostring(db.glowWhenNoLifebloom))
+    elseif cmd == "glowexpire" then
+        db.glowWhenExpiring = not db.glowWhenExpiring; UpdateGlow()
+        print("|cff66ff66LBW|r glow (expiring): " .. tostring(db.glowWhenExpiring))
     elseif cmd == "sound" then
         db.warnSound = not db.warnSound
         if db.warnSound then PlayAlertSound() end
@@ -633,6 +675,16 @@ SlashCmdList["LBW"] = function(msg)
         else
             print("|cff66ff66LBW|r usage: /lbw red <seconds 1-30> (current: " ..
                   tostring(db.redThreshold) .. ")")
+        end
+    elseif cmd == "scale" then
+        local n = tonumber(arg)
+        if n and n >= 0.5 and n <= 3.0 then
+            db.scale = n
+            ApplyScale()
+            print(string.format("|cff66ff66LBW|r scale %.2fx", db.scale))
+        else
+            print(string.format("|cff66ff66LBW|r usage: /lbw scale <0.5-3.0> (current: %.2f)",
+                  db.scale or 1.0))
         end
     elseif cmd == "unit" then
         if not arg or arg == "" or arg:lower() == "player" or arg:lower() == "self" then
