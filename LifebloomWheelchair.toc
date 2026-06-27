@@ -1,0 +1,9 @@
+## Interface: 120007
+## Title: Lifebloom Wheelchair
+## Notes: Targettable, Clique-compatible self HoT frame for Restoration Druids.
+## Version: 1.0.0
+## SavedVariables: LifebloomWheelchairDB
+
+Libs\LibStub\LibStub.lua
+Libs\LibCustomGlow-1.0\LibCustomGlow-1.0.lua
+Core.lua

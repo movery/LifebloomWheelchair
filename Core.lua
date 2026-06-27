@@ -1,0 +1,441 @@
+local addonName, ns = ...
+
+local LCG = LibStub("LibCustomGlow-1.0")
+
+-- ============================================================
+-- Constants
+-- ============================================================
+local LIFEBLOOM_SPELL_ID = 33763
+local UPDATE_THROTTLE = 0.1
+local GLOW_KEY = "lbw"
+
+-- Tracked HoTs, in display order (left -> right). Matched by spellID so that
+-- Rejuvenation (774) and Rejuvenation (Germination) (155777) light separately.
+local HOT_SPELLS = {
+    { name = "Lifebloom",                  spellID = 33763,  fallbackIcon = 134206 },
+    { name = "Regrowth",                   spellID = 8936,   fallbackIcon = 136085 },
+    { name = "Rejuvenation",               spellID = 774,    fallbackIcon = 136081 },
+    { name = "Rejuvenation (Germination)", spellID = 155777, fallbackIcon = 136081 },
+    { name = "Wild Growth",                spellID = 48438,  fallbackIcon = 236153 },
+}
+
+local ICON_SIZE      = 32
+local ICON_SPACING   = 4
+local FRAME_PADDING  = 6
+local NAME_HEIGHT    = 16
+local FRAME_WIDTH    = #HOT_SPELLS * ICON_SIZE + (#HOT_SPELLS - 1) * ICON_SPACING + FRAME_PADDING * 2
+local FRAME_HEIGHT   = ICON_SIZE + NAME_HEIGHT + FRAME_PADDING * 2
+
+local BACKDROP_TEXTURE = "Interface\\Buttons\\WHITE8X8"
+local DEFAULT_FONT     = "Fonts\\FRIZQT__.TTF"
+
+local DB_DEFAULTS = {
+    watchName           = nil,    -- nil = self ("player")
+    locked              = true,
+    glowWhenNoLifebloom = true,
+    pos                 = nil,     -- { point, relPoint, x, y }
+}
+
+-- ============================================================
+-- State
+-- ============================================================
+local db
+local frame          -- the secure unit button
+local manager        -- non-secure event driver
+local configFrame
+local pendingUnit    -- set while in combat; applied on PLAYER_REGEN_ENABLED
+
+-- ============================================================
+-- Helpers
+-- ============================================================
+local cachedUnits = {}
+local function RebuildUnitsCache()
+    wipe(cachedUnits)
+    cachedUnits[1] = "player"
+    if IsInRaid() then
+        for i = 1, 40 do cachedUnits[#cachedUnits + 1] = "raid" .. i end
+    elseif IsInGroup() then
+        for i = 1, 4 do cachedUnits[#cachedUnits + 1] = "party" .. i end
+    end
+end
+
+-- In 12.0, aura fields (spellId, duration, expirationTime, icon, sourceUnit, ...)
+-- are "secret values" during combat: they cannot be used as table keys, compared,
+-- or used in arithmetic in Lua. So we never read them. We match auras with
+-- GetUnitAuraBySpellID (the spellID we pass is a constant, matched engine-side),
+-- filter by the non-secret aura.isFromPlayerOrPlayerPet flag, and push the (secret)
+-- expiration/duration straight into the Cooldown sink, which accepts secret values.
+local function ResolveSpellData()
+    for _, info in ipairs(HOT_SPELLS) do
+        if not info.icon then
+            info.icon = C_Spell.GetSpellTexture(info.spellID) or info.fallbackIcon
+        end
+    end
+end
+
+-- Resolve the configured watch target to a live unit token. Falls back to
+-- "player" when the chosen member is absent/offline.
+local function ResolveWatchUnit()
+    local name = db.watchName
+    if not name or name == "" or name == "player" or name == UnitName("player") then
+        return "player"
+    end
+    RebuildUnitsCache()
+    for _, unit in ipairs(cachedUnits) do
+        if UnitExists(unit) and UnitName(unit) == name then
+            return unit
+        end
+    end
+    return "player"
+end
+
+-- ============================================================
+-- Aura / glow scanning
+-- ============================================================
+-- True if the player has Lifebloom out on any group member. Matches by spellID
+-- engine-side and filters with the non-secret isFromPlayerOrPlayerPet flag.
+local function HasLifebloomSomewhere()
+    for _, unit in ipairs(cachedUnits) do
+        if UnitExists(unit) then
+            local aura = C_UnitAuras.GetUnitAuraBySpellID(unit, LIFEBLOOM_SPELL_ID)
+            if aura and aura.isFromPlayerOrPlayerPet then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function UpdateGlow()
+    if not frame then return end
+    if db.glowWhenNoLifebloom and UnitAffectingCombat("player") and not HasLifebloomSomewhere() then
+        LCG.PixelGlow_Start(frame, nil, nil, nil, nil, nil, nil, nil, false, GLOW_KEY)
+    else
+        LCG.PixelGlow_Stop(frame, GLOW_KEY)
+    end
+end
+
+-- ============================================================
+-- Frame refresh
+-- ============================================================
+local function UpdateHots()
+    local unit = frame:GetAttribute("unit")
+    frame.nameText:SetText((unit and UnitName(unit)) or "")
+
+    local valid = unit and UnitExists(unit)
+    for i, info in ipairs(HOT_SPELLS) do
+        local iconFrame = frame.hots[i]
+        local aura = valid and C_UnitAuras.GetUnitAuraBySpellID(unit, info.spellID) or nil
+        if aura and aura.isFromPlayerOrPlayerPet then
+            iconFrame.icon:SetDesaturated(false)
+            iconFrame.icon:SetVertexColor(1, 1, 1)
+            -- Feed the (secret) expiration/duration into the cooldown sink; it
+            -- draws the sweep and countdown numbers without us reading the values.
+            if iconFrame.cd.SetCooldownFromExpirationTime then
+                iconFrame.cd:SetCooldownFromExpirationTime(aura.expirationTime, aura.duration)
+            end
+        else
+            iconFrame.icon:SetDesaturated(true)
+            iconFrame.icon:SetVertexColor(0.4, 0.4, 0.4)
+            iconFrame.cd:Clear()
+        end
+    end
+end
+
+-- ============================================================
+-- Unit binding (combat-safe)
+-- ============================================================
+local function ApplyWatchedUnit()
+    local unit = ResolveWatchUnit()
+    if InCombatLockdown() then
+        pendingUnit = unit
+        return
+    end
+    pendingUnit = nil
+    if frame:GetAttribute("unit") ~= unit then
+        frame:SetAttribute("unit", unit)
+    end
+    frame.dirty = true
+end
+
+-- ============================================================
+-- Movement / lock
+-- ============================================================
+local function ApplyLock()
+    if db.locked then
+        frame:RegisterForDrag()
+    else
+        frame:RegisterForDrag("LeftButton")
+    end
+end
+
+local function RestorePosition()
+    frame:ClearAllPoints()
+    local p = db.pos
+    if p then
+        frame:SetPoint(p.point, UIParent, p.relPoint, p.x, p.y)
+    else
+        frame:SetPoint("CENTER", UIParent, "CENTER", 0, -150)
+    end
+end
+
+-- ============================================================
+-- Config window
+-- ============================================================
+local function MakeCheck(parent, label, x, y, getter, onClick)
+    local cb = CreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
+    cb:SetPoint("TOPLEFT", x, y)
+    cb:SetChecked(getter())
+    local fs = cb:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    fs:SetPoint("LEFT", cb, "RIGHT", 4, 0)
+    fs:SetText(label)
+    cb:SetScript("OnClick", function(self) onClick(self:GetChecked() and true or false) end)
+    return cb
+end
+
+local function BuildConfig()
+    if configFrame then return configFrame end
+
+    local f = CreateFrame("Frame", "LifebloomWheelchairConfig", UIParent, "BasicFrameTemplateWithInset")
+    f:SetSize(300, 190)
+    f:SetPoint("CENTER")
+    f:SetFrameStrata("DIALOG")
+    f:SetMovable(true)
+    f:EnableMouse(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    if f.TitleText then f.TitleText:SetText("Lifebloom Wheelchair") end
+
+    local label = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    label:SetPoint("TOPLEFT", 14, -34)
+    label:SetText("Watch unit:")
+
+    local unitButton = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    unitButton:SetSize(180, 22)
+    unitButton:SetPoint("TOPLEFT", label, "BOTTOMLEFT", 0, -4)
+    local function RefreshUnitButtonText()
+        unitButton:SetText(db.watchName or "Yourself")
+    end
+    unitButton:SetScript("OnClick", function(self)
+        MenuUtil.CreateContextMenu(self, function(owner, root)
+            root:CreateButton("Yourself", function()
+                db.watchName = nil; ApplyWatchedUnit(); RefreshUnitButtonText()
+            end)
+            RebuildUnitsCache()
+            for _, unit in ipairs(cachedUnits) do
+                if unit ~= "player" and UnitExists(unit) then
+                    local n = UnitName(unit)
+                    if n then
+                        root:CreateButton(n, function()
+                            db.watchName = n; ApplyWatchedUnit(); RefreshUnitButtonText()
+                        end)
+                    end
+                end
+            end
+        end)
+    end)
+    RefreshUnitButtonText()
+
+    MakeCheck(f, "Lock frame", 16, -94, function() return db.locked end, function(v)
+        db.locked = v; ApplyLock()
+    end)
+    MakeCheck(f, "Glow when no Lifebloom out", 16, -126, function() return db.glowWhenNoLifebloom end, function(v)
+        db.glowWhenNoLifebloom = v; UpdateGlow()
+    end)
+
+    f:Hide()
+    configFrame = f
+    return f
+end
+
+-- ============================================================
+-- Frame construction
+-- ============================================================
+local function CreateHotIcon(parent, index)
+    local b = CreateFrame("Frame", nil, parent, "BackdropTemplate")
+    b:SetSize(ICON_SIZE, ICON_SIZE)
+    b:SetBackdrop({ edgeFile = BACKDROP_TEXTURE, edgeSize = 1 })
+    b:SetBackdropBorderColor(0, 0, 0, 1)
+
+    b.icon = b:CreateTexture(nil, "ARTWORK")
+    b.icon:SetPoint("TOPLEFT", 1, -1)
+    b.icon:SetPoint("BOTTOMRIGHT", -1, 1)
+    b.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+    b.cd = CreateFrame("Cooldown", nil, b, "CooldownFrameTemplate")
+    b.cd:SetAllPoints(b.icon)
+    b.cd:SetDrawEdge(false)
+    b.cd:SetHideCountdownNumbers(false) -- show the cooldown's own countdown text
+
+    if index == 1 then
+        b:SetPoint("TOPLEFT", parent, "TOPLEFT", FRAME_PADDING, -(FRAME_PADDING + NAME_HEIGHT))
+    else
+        b:SetPoint("LEFT", parent.hots[index - 1], "RIGHT", ICON_SPACING, 0)
+    end
+    return b
+end
+
+local function CreateMainFrame()
+    frame = CreateFrame("Button", "LifebloomWheelchairFrame", UIParent,
+        "SecureUnitButtonTemplate, BackdropTemplate")
+    frame:SetSize(FRAME_WIDTH, FRAME_HEIGHT)
+    frame:SetMovable(true)
+    frame:SetClampedToScreen(true)
+
+    -- Secure targeting + unit menu
+    frame:RegisterForClicks("AnyUp", "AnyDown")
+    frame:SetAttribute("type1", "target")
+    frame:SetAttribute("type2", "togglemenu")
+    frame:SetAttribute("unit", "player")
+    RegisterUnitWatch(frame)
+
+    -- Clique / click-cast registration
+    ClickCastFrames = ClickCastFrames or {}
+    ClickCastFrames[frame] = true
+
+    -- Visuals
+    frame.bg = frame:CreateTexture(nil, "BACKGROUND")
+    frame.bg:SetAllPoints()
+    frame.bg:SetColorTexture(0.05, 0.05, 0.05, 0.85)
+    frame:SetBackdrop({ edgeFile = BACKDROP_TEXTURE, edgeSize = 1 })
+    frame:SetBackdropBorderColor(0, 0, 0, 1)
+
+    frame.nameText = frame:CreateFontString(nil, "OVERLAY")
+    frame.nameText:SetFont(DEFAULT_FONT, 12, "OUTLINE")
+    frame.nameText:SetPoint("TOP", frame, "TOP", 0, -4)
+
+    frame.hots = {}
+    for i = 1, #HOT_SPELLS do
+        local iconFrame = CreateHotIcon(frame, i)
+        iconFrame.icon:SetTexture(HOT_SPELLS[i].icon)
+        iconFrame.icon:SetDesaturated(true)
+        iconFrame.icon:SetVertexColor(0.4, 0.4, 0.4)
+        frame.hots[i] = iconFrame
+    end
+
+    -- Movement (only active while unlocked)
+    frame:SetScript("OnDragStart", function(self)
+        if not db.locked and not InCombatLockdown() then self:StartMoving() end
+    end)
+    frame:SetScript("OnDragStop", function(self)
+        self:StopMovingOrSizing()
+        local point, _, relPoint, x, y = self:GetPoint()
+        db.pos = { point = point, relPoint = relPoint, x = x, y = y }
+    end)
+
+    frame:SetScript("OnAttributeChanged", function(self, name)
+        if name == "unit" then self.dirty = true end
+    end)
+
+    -- Single throttled refresh loop
+    frame:SetScript("OnUpdate", function(self, elapsed)
+        self.accum = (self.accum or 0) + elapsed
+        if self.accum < UPDATE_THROTTLE then return end
+        self.accum = 0
+        if self.dirty then
+            self.dirty = false
+            UpdateHots()
+            UpdateGlow()
+        end
+    end)
+end
+
+-- ============================================================
+-- Initialization
+-- ============================================================
+local function Initialize()
+    LifebloomWheelchairDB = LifebloomWheelchairDB or {}
+    db = LifebloomWheelchairDB
+    for k, v in pairs(DB_DEFAULTS) do
+        if db[k] == nil then db[k] = v end
+    end
+
+    ResolveSpellData()
+
+    CreateMainFrame()
+    RebuildUnitsCache()
+    RestorePosition()
+    ApplyLock()
+    ApplyWatchedUnit()
+    frame.dirty = true
+
+    manager = CreateFrame("Frame")
+    manager:RegisterEvent("GROUP_ROSTER_UPDATE")
+    manager:RegisterEvent("PLAYER_ENTERING_WORLD")
+    manager:RegisterEvent("PLAYER_REGEN_ENABLED")
+    manager:RegisterEvent("PLAYER_REGEN_DISABLED")
+    manager:RegisterEvent("UNIT_AURA")
+    manager:SetScript("OnEvent", function(self, event)
+        if event == "UNIT_AURA" or event == "PLAYER_REGEN_DISABLED" then
+            frame.dirty = true
+        elseif event == "PLAYER_REGEN_ENABLED" then
+            if pendingUnit then ApplyWatchedUnit() end
+            frame.dirty = true
+        else -- GROUP_ROSTER_UPDATE / PLAYER_ENTERING_WORLD
+            ResolveSpellData() -- fill any names that weren't ready at load
+            RebuildUnitsCache()
+            ApplyWatchedUnit()
+            frame.dirty = true
+        end
+    end)
+
+    print("|cff66ff66Lifebloom Wheelchair|r loaded. Type /lbw to configure.")
+end
+
+local loader = CreateFrame("Frame")
+loader:RegisterEvent("ADDON_LOADED")
+loader:SetScript("OnEvent", function(self, _, name)
+    if name == addonName then
+        Initialize()
+        self:UnregisterEvent("ADDON_LOADED")
+    end
+end)
+
+-- ============================================================
+-- Slash command
+-- ============================================================
+SLASH_LBW1 = "/lbw"
+SlashCmdList["LBW"] = function(msg)
+    local cmd, arg = strsplit(" ", msg or "", 2)
+    cmd = (cmd or ""):lower()
+    if cmd == "lock" then
+        db.locked = not db.locked; ApplyLock()
+        print("|cff66ff66LBW|r lock: " .. tostring(db.locked))
+    elseif cmd == "glow" then
+        db.glowWhenNoLifebloom = not db.glowWhenNoLifebloom; UpdateGlow()
+        print("|cff66ff66LBW|r glow: " .. tostring(db.glowWhenNoLifebloom))
+    elseif cmd == "unit" then
+        if not arg or arg == "" or arg:lower() == "player" or arg:lower() == "self" then
+            db.watchName = nil
+        else
+            db.watchName = arg
+        end
+        ApplyWatchedUnit()
+        print("|cff66ff66LBW|r watching: " .. (db.watchName or "yourself"))
+    elseif cmd == "reset" then
+        db.pos = nil; RestorePosition()
+        print("|cff66ff66LBW|r position reset.")
+    elseif cmd == "status" then
+        local unit = frame:GetAttribute("unit")
+        print("|cff66ff66LBW status|r")
+        print("  glow setting: " .. tostring(db.glowWhenNoLifebloom))
+        print("  in combat: " .. tostring(UnitAffectingCombat("player")))
+        print("  lifebloom out somewhere: " .. tostring(HasLifebloomSomewhere()))
+        print("  watched unit: " .. tostring(unit) .. " (" .. tostring(unit and UnitName(unit)) .. ")")
+        print("  units scanned: " .. #cachedUnits)
+    elseif cmd == "glowtest" then
+        if frame.glowTestOn then
+            LCG.PixelGlow_Stop(frame, GLOW_KEY)
+            frame.glowTestOn = false
+            print("|cff66ff66LBW|r forced glow OFF")
+        else
+            LCG.PixelGlow_Start(frame, nil, nil, nil, nil, nil, nil, nil, false, GLOW_KEY)
+            frame.glowTestOn = true
+            print("|cff66ff66LBW|r forced glow ON (run again to turn off)")
+        end
+    else
+        BuildConfig()
+        configFrame:SetShown(not configFrame:IsShown())
+    end
+end
