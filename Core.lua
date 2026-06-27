@@ -217,15 +217,62 @@ local function HotRedThreshold(index)
     return db.redThreshold or 4
 end
 
+-- Lifebloom is always tracked; the others default to tracked unless toggled off.
+local function IsTracked(spellID)
+    if spellID == LIFEBLOOM_SPELL_ID then return true end
+    return db.trackHot[spellID] ~= false
+end
+
+-- Show only the tracked HoT icons in a contiguous, centered row. The frame width
+-- is the larger of the icon row and the unit name, so the name always fits.
+local function LayoutHots()
+    if not frame or not frame.hots then return end
+    local count = 0
+    for _, info in ipairs(HOT_SPELLS) do
+        if IsTracked(info.spellID) then count = count + 1 end
+    end
+    if count < 1 then count = 1 end
+
+    local rowInner = count * ICON_SIZE + (count - 1) * ICON_SPACING
+    local nameInner = frame.nameText:GetStringWidth() or 0
+    local inner = math.max(rowInner, nameInner)
+    local startX = FRAME_PADDING + (inner - rowInner) / 2  -- center the icon row
+
+    local prev
+    for i, info in ipairs(HOT_SPELLS) do
+        local b = frame.hots[i]
+        if IsTracked(info.spellID) then
+            b:ClearAllPoints()
+            if not prev then
+                b:SetPoint("TOPLEFT", frame, "TOPLEFT", startX, -(FRAME_PADDING + NAME_HEIGHT))
+            else
+                b:SetPoint("LEFT", prev, "RIGHT", ICON_SPACING, 0)
+            end
+            b:Show()
+            prev = b
+        else
+            b:Hide()
+            b.active = false
+        end
+    end
+    if not InCombatLockdown() then frame:SetWidth(inner + FRAME_PADDING * 2) end
+end
+
 -- Full refresh (on aura change): icon state, swipe, and stored expiry.
 local function UpdateHots()
     local unit = frame:GetAttribute("unit")
-    frame.nameText:SetText((unit and UnitName(unit)) or "")
+    local name = (unit and UnitName(unit)) or ""
+    frame.nameText:SetText(name)
+    if name ~= frame.lastName then
+        frame.lastName = name
+        LayoutHots()  -- re-size so the name still fits
+    end
 
     local valid = unit and UnitExists(unit)
     for i, info in ipairs(HOT_SPELLS) do
         local iconFrame = frame.hots[i]
-        local aura = valid and C_UnitAuras.GetUnitAuraBySpellID(unit, info.spellID) or nil
+        local aura = IsTracked(info.spellID) and valid
+            and C_UnitAuras.GetUnitAuraBySpellID(unit, info.spellID) or nil
         if aura and aura.isFromPlayerOrPlayerPet then
             iconFrame.icon:SetDesaturated(false)
             iconFrame.icon:SetVertexColor(1, 1, 1)
@@ -325,7 +372,7 @@ local function BuildConfig()
     if configFrame then return configFrame end
 
     local f = CreateFrame("Frame", "LifebloomWheelchairConfig", UIParent, "BasicFrameTemplateWithInset")
-    f:SetSize(300, 452)
+    f:SetSize(300, 520)
     f:SetPoint("CENTER")
     f:SetFrameStrata("DIALOG")
     f:SetMovable(true)
@@ -468,6 +515,49 @@ local function BuildConfig()
         ApplyScale()
     end)
 
+    -- Trackable buffs: click an icon to toggle it (colored = tracked, grey = off)
+    local trackLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    trackLabel:SetPoint("TOPLEFT", scaleSlider, "BOTTOMLEFT", -4, -24)
+    trackLabel:SetText("Trackable buffs:")
+
+    local prevBtn
+    for i = 2, #HOT_SPELLS do  -- skip Lifebloom (always tracked)
+        local info = HOT_SPELLS[i]
+        local btn = CreateFrame("Button", nil, f)
+        btn:SetSize(30, 30)
+        if not prevBtn then
+            btn:SetPoint("TOPLEFT", trackLabel, "BOTTOMLEFT", 4, -6)
+        else
+            btn:SetPoint("LEFT", prevBtn, "RIGHT", 10, 0)
+        end
+        btn.tex = btn:CreateTexture(nil, "ARTWORK")
+        btn.tex:SetAllPoints()
+        btn.tex:SetTexture(info.icon)
+        btn.tex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        btn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+        local function refresh()
+            if IsTracked(info.spellID) then
+                btn.tex:SetDesaturated(false); btn.tex:SetVertexColor(1, 1, 1)
+            else
+                btn.tex:SetDesaturated(true); btn.tex:SetVertexColor(0.4, 0.4, 0.4)
+            end
+        end
+        btn:SetScript("OnClick", function()
+            db.trackHot[info.spellID] = not IsTracked(info.spellID)
+            refresh()
+            LayoutHots()
+            frame.dirty = true
+        end)
+        btn:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:SetText(info.name)
+            GameTooltip:Show()
+        end)
+        btn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        refresh()
+        prevBtn = btn
+    end
+
     f:Hide()
     configFrame = f
     return f
@@ -544,6 +634,7 @@ local function CreateMainFrame()
         iconFrame.icon:SetVertexColor(0.4, 0.4, 0.4)
         frame.hots[i] = iconFrame
     end
+    LayoutHots()  -- show only tracked icons and size the frame
 
     -- Movement (only active while unlocked)
     frame:SetScript("OnDragStart", function(self)
@@ -586,6 +677,7 @@ local function Initialize()
     for k, v in pairs(DB_DEFAULTS) do
         if db[k] == nil then db[k] = v end
     end
+    db.trackHot = db.trackHot or {}  -- spellID -> false when disabled (default tracked)
 
     ResolveSpellData()
 
@@ -606,9 +698,9 @@ local function Initialize()
     manager:SetScript("OnEvent", function(self, event)
         if event == "UNIT_AURA" or event == "PLAYER_REGEN_DISABLED" then
             frame.dirty = true
-            frame.dirty = true
         elseif event == "PLAYER_REGEN_ENABLED" then
             if pendingUnit then ApplyWatchedUnit() end
+            LayoutHots()  -- apply any width change deferred during combat
             frame.dirty = true
         else -- GROUP_ROSTER_UPDATE / PLAYER_ENTERING_WORLD
             if not LSM then LSM = LibStub("LibSharedMedia-3.0", true) end
