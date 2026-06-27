@@ -9,6 +9,15 @@ local LIFEBLOOM_SPELL_ID = 33763
 local UPDATE_THROTTLE = 0.1
 local GLOW_KEY = "lbw"
 
+-- Built-in alert sounds (always available). LibSharedMedia sounds are added to
+-- the picker too when any loaded addon provides the library.
+local BUILTIN_SOUNDS = {
+    { id = 232418,                label = "Sonar Ping" },
+    { id = 316525,                label = "Water Drop Synth" },
+    { id = SOUNDKIT.RAID_WARNING, label = "Raid Warning" },
+    { id = SOUNDKIT.READY_CHECK,  label = "Ready Check" },
+}
+
 -- Tracked HoTs, in display order (left -> right). Matched by spellID so that
 -- Rejuvenation (774) and Rejuvenation (Germination) (155777) light separately.
 local HOT_SPELLS = {
@@ -33,7 +42,12 @@ local DB_DEFAULTS = {
     watchName           = nil,    -- nil = self ("player")
     locked              = true,
     glowWhenNoLifebloom = true,
-    pos                 = nil,     -- { point, relPoint, x, y }
+    warnSound           = true,           -- play a sound shortly before Lifebloom expires
+    warnSeconds         = 4,              -- how many seconds before expiry to alert
+    soundName           = "Sonar Ping",   -- display name / LSM key
+    soundID             = 232418,         -- SoundKit id (used when soundIsLSM = false)
+    soundIsLSM          = false,          -- true = play an LSM sound via its name
+    pos                 = nil,             -- { point, relPoint, x, y }
 }
 
 -- ============================================================
@@ -44,6 +58,13 @@ local frame          -- the secure unit button
 local manager        -- non-secure event driver
 local configFrame
 local pendingUnit    -- set while in combat; applied on PLAYER_REGEN_ENABLED
+local LSM            -- LibSharedMedia-3.0 handle, acquired lazily if present
+
+-- Expire-sound tracking. Like LifebloomTracker, we read the live expirationTime
+-- each tick and fire once when it drops within warnSeconds; reading the real
+-- remaining time means stacks (no change) and refreshes (resets it) just work.
+local lbAlerted      -- sound already played for the current Lifebloom window
+local debugOn        -- /lbw debug: print when the alert fires
 
 -- ============================================================
 -- Helpers
@@ -112,6 +133,55 @@ local function UpdateGlow()
         LCG.PixelGlow_Start(frame, nil, nil, nil, nil, nil, nil, nil, false, GLOW_KEY)
     else
         LCG.PixelGlow_Stop(frame, GLOW_KEY)
+    end
+end
+
+-- ============================================================
+-- Pandemic sound (Lifebloom refresh reminder)
+-- ============================================================
+-- Play the currently selected alert sound (built-in SoundKit or LSM file).
+local function PlayAlertSound()
+    if not db then return end
+    if db.soundIsLSM and LSM then
+        local media = LSM:Fetch("sound", db.soundName, true)
+        if media then
+            if type(media) == "number" then
+                PlaySound(media, "Master")
+            else
+                PlaySoundFile(media, "Master")
+            end
+            return
+        end
+    end
+    if db.soundID then
+        PlaySound(db.soundID, "Master")
+    end
+end
+
+-- Remaining seconds on the player's Lifebloom on the watched unit, or nil.
+-- Reads the live expirationTime like LifebloomTracker, so stacks (no change) and
+-- refreshes (resets it) are handled automatically.
+local function LifebloomRemaining()
+    local unit = frame and frame:GetAttribute("unit")
+    if not unit or not UnitExists(unit) then return nil end
+    local aura = C_UnitAuras.GetUnitAuraBySpellID(unit, LIFEBLOOM_SPELL_ID)
+    if not (aura and aura.isFromPlayerOrPlayerPet and aura.expirationTime) then return nil end
+    return aura.expirationTime - GetTime()
+end
+
+-- Called from the throttled loop: fire once when remaining drops within
+-- warnSeconds; re-arm whenever it climbs back above (a refresh) or drops off.
+local function CheckExpireSound()
+    if not db.warnSound then return end
+    local rem = LifebloomRemaining()
+    if rem and rem > 0 and rem <= (db.warnSeconds or 4) then
+        if not lbAlerted then
+            lbAlerted = true
+            if debugOn then print(string.format("|cff66ff66LBW|r expire alert (%.1fs) -> sound", rem)) end
+            PlayAlertSound()
+        end
+    else
+        lbAlerted = false
     end
 end
 
@@ -197,7 +267,7 @@ local function BuildConfig()
     if configFrame then return configFrame end
 
     local f = CreateFrame("Frame", "LifebloomWheelchairConfig", UIParent, "BasicFrameTemplateWithInset")
-    f:SetSize(300, 190)
+    f:SetSize(300, 320)
     f:SetPoint("CENTER")
     f:SetFrameStrata("DIALOG")
     f:SetMovable(true)
@@ -242,6 +312,60 @@ local function BuildConfig()
     end)
     MakeCheck(f, "Glow when no Lifebloom out", 16, -126, function() return db.glowWhenNoLifebloom end, function(v)
         db.glowWhenNoLifebloom = v; UpdateGlow()
+    end)
+    MakeCheck(f, "Sound before Lifebloom expires", 16, -158, function() return db.warnSound end, function(v)
+        db.warnSound = v
+        if v then PlayAlertSound() end
+    end)
+
+    -- Alert sound picker (built-in + LibSharedMedia sounds)
+    local soundLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    soundLabel:SetPoint("TOPLEFT", 14, -190)
+    soundLabel:SetText("Alert sound:")
+
+    local soundButton = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    soundButton:SetSize(180, 22)
+    soundButton:SetPoint("TOPLEFT", soundLabel, "BOTTOMLEFT", 0, -4)
+    local function RefreshSoundButtonText()
+        soundButton:SetText(db.soundName or "Sonar Ping")
+    end
+    soundButton:SetScript("OnClick", function(self)
+        MenuUtil.CreateContextMenu(self, function(owner, root)
+            local function pick(name, id, isLSM)
+                db.soundName, db.soundID, db.soundIsLSM = name, id, isLSM
+                RefreshSoundButtonText()
+                PlayAlertSound()
+            end
+            for _, s in ipairs(BUILTIN_SOUNDS) do
+                root:CreateButton(s.label, function() pick(s.label, s.id, false) end)
+            end
+            if LSM then
+                local sub = root:CreateButton("Shared Media")
+                for _, name in ipairs(LSM:List("sound")) do
+                    sub:CreateButton(name, function() pick(name, nil, true) end)
+                end
+            end
+        end)
+    end)
+    RefreshSoundButtonText()
+
+    -- Warn-time slider: how many seconds before expiry to alert
+    local slider = CreateFrame("Slider", "LifebloomWheelchairWarnSlider", f, "OptionsSliderTemplate")
+    slider:SetPoint("TOPLEFT", soundButton, "BOTTOMLEFT", 4, -28)
+    slider:SetWidth(170)
+    slider:SetMinMaxValues(1, 10)
+    slider:SetValueStep(1)
+    slider:SetObeyStepOnDrag(true)
+    local sName = slider:GetName()
+    _G[sName .. "Low"]:SetText("1s")
+    _G[sName .. "High"]:SetText("10s")
+    local function SetSliderText(v) _G[sName .. "Text"]:SetText("Warn " .. v .. "s before expiry") end
+    slider:SetValue(db.warnSeconds or 4)
+    SetSliderText(db.warnSeconds or 4)
+    slider:SetScript("OnValueChanged", function(self, value)
+        value = math.floor(value + 0.5)
+        db.warnSeconds = value
+        SetSliderText(value)
     end)
 
     f:Hide()
@@ -325,7 +449,10 @@ local function CreateMainFrame()
     end)
 
     frame:SetScript("OnAttributeChanged", function(self, name)
-        if name == "unit" then self.dirty = true end
+        if name == "unit" then
+            self.dirty = true
+            lbAlerted = false
+        end
     end)
 
     -- Single throttled refresh loop
@@ -333,6 +460,7 @@ local function CreateMainFrame()
         self.accum = (self.accum or 0) + elapsed
         if self.accum < UPDATE_THROTTLE then return end
         self.accum = 0
+        CheckExpireSound()  -- first, so a HoT/glow error can't suppress the alert
         if self.dirty then
             self.dirty = false
             UpdateHots()
@@ -369,10 +497,12 @@ local function Initialize()
     manager:SetScript("OnEvent", function(self, event)
         if event == "UNIT_AURA" or event == "PLAYER_REGEN_DISABLED" then
             frame.dirty = true
+            frame.dirty = true
         elseif event == "PLAYER_REGEN_ENABLED" then
             if pendingUnit then ApplyWatchedUnit() end
             frame.dirty = true
         else -- GROUP_ROSTER_UPDATE / PLAYER_ENTERING_WORLD
+            if not LSM then LSM = LibStub("LibSharedMedia-3.0", true) end
             ResolveSpellData() -- fill any names that weren't ready at load
             RebuildUnitsCache()
             ApplyWatchedUnit()
@@ -405,6 +535,26 @@ SlashCmdList["LBW"] = function(msg)
     elseif cmd == "glow" then
         db.glowWhenNoLifebloom = not db.glowWhenNoLifebloom; UpdateGlow()
         print("|cff66ff66LBW|r glow: " .. tostring(db.glowWhenNoLifebloom))
+    elseif cmd == "sound" then
+        db.warnSound = not db.warnSound
+        if db.warnSound then PlayAlertSound() end
+        print("|cff66ff66LBW|r expire sound: " .. tostring(db.warnSound) ..
+              " (" .. tostring(db.soundName) .. ")")
+    elseif cmd == "testsound" then
+        print("|cff66ff66LBW|r playing: " .. tostring(db.soundName))
+        PlayAlertSound()
+    elseif cmd == "debug" then
+        debugOn = not debugOn
+        print("|cff66ff66LBW|r debug: " .. tostring(debugOn))
+    elseif cmd == "warn" then
+        local n = tonumber(arg)
+        if n and n >= 1 and n <= 30 then
+            db.warnSeconds = math.floor(n + 0.5)
+            print("|cff66ff66LBW|r warn " .. db.warnSeconds .. "s before expiry")
+        else
+            print("|cff66ff66LBW|r usage: /lbw warn <seconds 1-30> (current: " ..
+                  tostring(db.warnSeconds) .. ")")
+        end
     elseif cmd == "unit" then
         if not arg or arg == "" or arg:lower() == "player" or arg:lower() == "self" then
             db.watchName = nil
@@ -424,6 +574,11 @@ SlashCmdList["LBW"] = function(msg)
         print("  lifebloom out somewhere: " .. tostring(HasLifebloomSomewhere()))
         print("  watched unit: " .. tostring(unit) .. " (" .. tostring(unit and UnitName(unit)) .. ")")
         print("  units scanned: " .. #cachedUnits)
+        print("  expire sound: " .. tostring(db.warnSound) ..
+              " @ " .. tostring(db.warnSeconds) .. "s")
+        local rem = LifebloomRemaining()
+        print("  lifebloom remaining on watched: " ..
+              (rem and string.format("%.1fs", rem) or "none"))
     elseif cmd == "glowtest" then
         if frame.glowTestOn then
             LCG.PixelGlow_Stop(frame, GLOW_KEY)
