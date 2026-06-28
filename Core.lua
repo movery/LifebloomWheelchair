@@ -484,6 +484,7 @@ end
 --   selected and known      -> full color (will appear on the frame)
 --   selected but not known  -> colored but dimmed (won't appear on the frame)
 local trackButtons = {}
+local draggingTrackBtn        -- the button currently being dragged, if any
 local TRACK_SLOT_PITCH = 40   -- 30px button + 10px gap
 
 -- Position the buttons into their array-order slots. The button being dragged
@@ -543,12 +544,14 @@ end
 
 local function BeginDragTrack(self)
     if not configFrame then return end
+    draggingTrackBtn = self
     self:SetFrameLevel(configFrame:GetFrameLevel() + 10)  -- draw above siblings
     self:SetAlpha(0.85)
     self:SetScript("OnUpdate", UpdateDragTrack)
 end
 
 local function EndDragTrack(self)
+    draggingTrackBtn = nil
     self:SetScript("OnUpdate", nil)
     self:SetAlpha(1)
     self:SetFrameLevel(configFrame:GetFrameLevel() + 1)
@@ -777,6 +780,11 @@ local function BuildConfig()
 
     configFrame = f
     f:SetScript("OnShow", RefreshTrackPane)
+    f:SetScript("OnHide", function()
+        -- if hidden mid-drag (e.g. combat), finalize so the button doesn't
+        -- resume following the cursor the next time the pane opens
+        if draggingTrackBtn then EndDragTrack(draggingTrackBtn) end
+    end)
     RefreshTrackPane()
     f:Hide()
     return f
@@ -922,6 +930,9 @@ local function Initialize()
     manager:SetScript("OnEvent", function(self, event)
         if event == "UNIT_AURA" or event == "PLAYER_REGEN_DISABLED" then
             frame.dirty = true
+            if event == "PLAYER_REGEN_DISABLED" and configFrame and configFrame:IsShown() then
+                configFrame:Hide()  -- the config pane is not usable in combat
+            end
         elseif event == "PLAYER_REGEN_ENABLED" then
             if pendingUnit then ApplyWatchedUnit() end
             UpdateEnabled()
@@ -1049,6 +1060,10 @@ SlashCmdList["LBW"] = function(msg)
             print("|cff66ff66LBW|r forced glow ON (run again to turn off)")
         end
     else
+        if InCombatLockdown() then
+            print("|cff66ff66LBW|r config can't be opened in combat.")
+            return
+        end
         BuildConfig()
         configFrame:SetShown(not configFrame:IsShown())
     end
