@@ -37,6 +37,12 @@ for _, info in ipairs(HOT_SPELLS) do
     KNOWN_CHECK[info.spellID] = info.knownVia or info.spellID
 end
 
+-- aura spellID -> index in HOT_SPELLS / frame.hots, for display-order lookups.
+local SPELL_INDEX = {}
+for i, info in ipairs(HOT_SPELLS) do
+    SPELL_INDEX[info.spellID] = i
+end
+
 local ICON_SIZE      = 32
 local ICON_SPACING   = 4
 local FRAME_PADDING  = 6
@@ -278,18 +284,37 @@ local function IsTracked(spellID)
     return db.trackHot[spellID] ~= false
 end
 
+-- frame.hots indices in display order: Lifebloom is pinned first (always tracked,
+-- not shown in the reorder pane), then the user-defined db.order, then any spells
+-- not yet present in the order (e.g. added in a later version).
+local function OrderedIndices()
+    local result, seen = {}, {}
+    local lb = SPELL_INDEX[LIFEBLOOM_SPELL_ID]
+    if lb then result[#result + 1] = lb; seen[lb] = true end
+    if db.order then
+        for _, sid in ipairs(db.order) do
+            local i = SPELL_INDEX[sid]
+            if i and not seen[i] then result[#result + 1] = i; seen[i] = true end
+        end
+    end
+    for i = 1, #HOT_SPELLS do
+        if not seen[i] then result[#result + 1] = i end
+    end
+    return result
+end
+
 -- Show only the tracked HoT icons, wrapping into centered rows after maxPerRow
 -- icons (e.g. 5 buffs at 3/row -> a row of 3 above a row of 2, each centered).
 -- The frame width fits the widest row (or the unit name); the height grows with
--- the number of rows.
+-- the number of rows. Icons appear in the user's configured order (OrderedIndices).
 local function LayoutHots()
     if not frame or not frame.hots then return end
 
     -- Collect tracked icons in display order; hide the rest.
     local tracked = {}
-    for i, info in ipairs(HOT_SPELLS) do
+    for _, i in ipairs(OrderedIndices()) do
         local b = frame.hots[i]
-        if IsTracked(info.spellID) then
+        if IsTracked(HOT_SPELLS[i].spellID) then
             tracked[#tracked + 1] = b
         else
             b:Hide()
@@ -453,21 +478,33 @@ local function MakeCheck(parent, label, x, y, getter, onClick)
 end
 
 -- Trackable-buffs pane: every buff is shown so any can be marked trackable, even
--- ones the player doesn't currently know. Coloring conveys three states:
+-- ones the player doesn't currently know. Click toggles tracking; drag to reorder
+-- (the order defines how icons appear on the unit frame). Coloring conveys state:
 --   not selected            -> desaturated, dark gray
 --   selected and known      -> full color (will appear on the frame)
 --   selected but not known  -> colored but dimmed (won't appear on the frame)
 local trackButtons = {}
+local TRACK_SLOT_PITCH = 40   -- 30px button + 10px gap
+
+-- Position the buttons into their array-order slots. The button being dragged
+-- (if any) is skipped, so its slot is left empty as a drop gap while it follows
+-- the cursor.
+local function LayoutTrackButtons(skip)
+    if not configFrame then return end
+    local k = 0
+    for _, btn in ipairs(trackButtons) do
+        if btn ~= skip then
+            btn:ClearAllPoints()
+            btn:SetPoint("TOPLEFT", configFrame.trackAnchor, "BOTTOMLEFT", 4 + k * TRACK_SLOT_PITCH, -6)
+        end
+        k = k + 1
+    end
+end
+
 local function RefreshTrackPane()
     if not configFrame then return end
-    local prev
+    LayoutTrackButtons(nil)
     for _, btn in ipairs(trackButtons) do
-        btn:ClearAllPoints()
-        if not prev then
-            btn:SetPoint("TOPLEFT", configFrame.trackAnchor, "BOTTOMLEFT", 4, -6)
-        else
-            btn:SetPoint("LEFT", prev, "RIGHT", 10, 0)
-        end
         btn:Show()
         if db.trackHot[btn.spellID] == false then
             btn.tex:SetDesaturated(true); btn.tex:SetVertexColor(0.4, 0.4, 0.4)
@@ -476,8 +513,50 @@ local function RefreshTrackPane()
         else
             btn.tex:SetDesaturated(false); btn.tex:SetVertexColor(0.7, 0.7, 0.7)
         end
-        prev = btn
     end
+end
+
+-- Drag-to-reorder. While dragging, the button follows the cursor and the array is
+-- reordered live (with a gap at the insertion point); on drop the order persists
+-- to db.order and the unit frame re-lays out.
+local function UpdateDragTrack(self)
+    local anchor = configFrame and configFrame.trackAnchor
+    local anchorLeft = anchor and anchor:GetLeft()
+    if not anchorLeft then return end
+    local relX = GetCursorPosition() / configFrame:GetEffectiveScale() - anchorLeft
+
+    -- Nearest slot to the cursor (slot k center sits at 4 + k*pitch + 15).
+    local idx = math.floor((relX - 19) / TRACK_SLOT_PITCH + 0.5)
+    idx = math.max(0, math.min(#trackButtons - 1, idx))
+
+    local cur
+    for i, b in ipairs(trackButtons) do if b == self then cur = i; break end end
+    if cur and cur ~= idx + 1 then
+        table.remove(trackButtons, cur)
+        table.insert(trackButtons, idx + 1, self)
+    end
+
+    LayoutTrackButtons(self)  -- reflow the others, leaving a gap for this one
+    self:ClearAllPoints()
+    self:SetPoint("CENTER", anchor, "BOTTOMLEFT", relX, -21)  -- follow cursor, row Y
+end
+
+local function BeginDragTrack(self)
+    if not configFrame then return end
+    self:SetFrameLevel(configFrame:GetFrameLevel() + 10)  -- draw above siblings
+    self:SetAlpha(0.85)
+    self:SetScript("OnUpdate", UpdateDragTrack)
+end
+
+local function EndDragTrack(self)
+    self:SetScript("OnUpdate", nil)
+    self:SetAlpha(1)
+    self:SetFrameLevel(configFrame:GetFrameLevel() + 1)
+    db.order = {}
+    for _, b in ipairs(trackButtons) do db.order[#db.order + 1] = b.spellID end
+    RefreshTrackPane()
+    LayoutHots()
+    frame.dirty = true
 end
 
 local function BuildConfig()
@@ -674,13 +753,26 @@ local function BuildConfig()
             LayoutHots()
             frame.dirty = true
         end)
+        btn:RegisterForDrag("LeftButton")
+        btn:SetScript("OnDragStart", BeginDragTrack)
+        btn:SetScript("OnDragStop", EndDragTrack)
         btn:SetScript("OnEnter", function(self)
             GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
             GameTooltip:SetText(info.name)
+            GameTooltip:AddLine("Click to toggle, drag to reorder", 0.7, 0.7, 0.7)
             GameTooltip:Show()
         end)
         btn:SetScript("OnLeave", function() GameTooltip:Hide() end)
         trackButtons[#trackButtons + 1] = btn
+    end
+
+    -- Apply the saved display order to the pane button array.
+    if db.order then
+        local rank = {}
+        for i, sid in ipairs(db.order) do rank[sid] = i end
+        table.sort(trackButtons, function(a, b)
+            return (rank[a.spellID] or math.huge) < (rank[b.spellID] or math.huge)
+        end)
     end
 
     configFrame = f
