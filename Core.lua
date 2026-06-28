@@ -51,6 +51,7 @@ local DB_DEFAULTS = {
     watchName           = nil,    -- nil = self ("player")
     locked              = true,
     scale               = 1.0,    -- frame scale (keeps the aspect ratio)
+    maxPerRow           = #HOT_SPELLS,  -- icons per row before wrapping (default: all in one row)
     glowWhenNoLifebloom = true,
     glowWhenExpiring    = true,   -- glow while Lifebloom is in its warning window
     warnSound           = true,           -- play a sound shortly before Lifebloom expires
@@ -277,39 +278,55 @@ local function IsTracked(spellID)
     return db.trackHot[spellID] ~= false
 end
 
--- Show only the tracked HoT icons in a contiguous, centered row. The frame width
--- is the larger of the icon row and the unit name, so the name always fits.
+-- Show only the tracked HoT icons, wrapping into centered rows after maxPerRow
+-- icons (e.g. 5 buffs at 3/row -> a row of 3 above a row of 2, each centered).
+-- The frame width fits the widest row (or the unit name); the height grows with
+-- the number of rows.
 local function LayoutHots()
     if not frame or not frame.hots then return end
-    local count = 0
-    for _, info in ipairs(HOT_SPELLS) do
-        if IsTracked(info.spellID) then count = count + 1 end
-    end
-    if count < 1 then count = 1 end
 
-    local rowInner = count * ICON_SIZE + (count - 1) * ICON_SPACING
-    local nameInner = frame.nameText:GetStringWidth() or 0
-    local inner = math.max(rowInner, nameInner)
-    local startX = FRAME_PADDING + (inner - rowInner) / 2  -- center the icon row
-
-    local prev
+    -- Collect tracked icons in display order; hide the rest.
+    local tracked = {}
     for i, info in ipairs(HOT_SPELLS) do
         local b = frame.hots[i]
         if IsTracked(info.spellID) then
-            b:ClearAllPoints()
-            if not prev then
-                b:SetPoint("TOPLEFT", frame, "TOPLEFT", startX, -(FRAME_PADDING + NAME_HEIGHT))
-            else
-                b:SetPoint("LEFT", prev, "RIGHT", ICON_SPACING, 0)
-            end
-            b:Show()
-            prev = b
+            tracked[#tracked + 1] = b
         else
             b:Hide()
             b.active = false
         end
     end
-    if not InCombatLockdown() then frame:SetWidth(inner + FRAME_PADDING * 2) end
+
+    local n = #tracked
+    local maxPerRow = db.maxPerRow or #HOT_SPELLS
+    if maxPerRow < 1 then maxPerRow = 1 end
+
+    -- Widest row = a full row (or fewer if there aren't that many icons).
+    local perRow = math.min(maxPerRow, math.max(n, 1))
+    local fullRowWidth = perRow * ICON_SIZE + (perRow - 1) * ICON_SPACING
+    local nameInner = frame.nameText:GetStringWidth() or 0
+    local inner = math.max(fullRowWidth, nameInner)
+    local numRows = math.max(1, math.ceil(n / maxPerRow))
+
+    for idx = 1, n do
+        local b = tracked[idx]
+        local row = math.floor((idx - 1) / maxPerRow)
+        local col = (idx - 1) % maxPerRow
+        local iconsThisRow = math.min(maxPerRow, n - row * maxPerRow)
+        local thisRowWidth = iconsThisRow * ICON_SIZE + (iconsThisRow - 1) * ICON_SPACING
+        local x = FRAME_PADDING + (inner - thisRowWidth) / 2 + col * (ICON_SIZE + ICON_SPACING)
+        local y = FRAME_PADDING + NAME_HEIGHT + row * (ICON_SIZE + ICON_SPACING)
+        b:ClearAllPoints()
+        b:SetPoint("TOPLEFT", frame, "TOPLEFT", x, -y)
+        b:Show()
+    end
+
+    if not InCombatLockdown() then
+        local w = inner + FRAME_PADDING * 2
+        local h = FRAME_PADDING + NAME_HEIGHT
+            + numRows * ICON_SIZE + (numRows - 1) * ICON_SPACING + FRAME_PADDING
+        frame:SetSize(w, h)
+    end
 end
 
 -- Full refresh (on aura change): icon state, swipe, and stored expiry.
@@ -467,7 +484,7 @@ local function BuildConfig()
     if configFrame then return configFrame end
 
     local f = CreateFrame("Frame", "LifebloomWheelchairConfig", UIParent, "BasicFrameTemplateWithInset")
-    f:SetSize(300, 520)
+    f:SetSize(300, 575)
     f:SetPoint("CENTER")
     f:SetFrameStrata("DIALOG")
     f:SetMovable(true)
@@ -610,10 +627,33 @@ local function BuildConfig()
         ApplyScale()
     end)
 
+    -- Max icons per row (tracked buffs wrap into centered rows after this many)
+    local rowSlider = CreateFrame("Slider", "LifebloomWheelchairRowSlider", f, "OptionsSliderTemplate")
+    rowSlider:SetPoint("TOPLEFT", scaleSlider, "BOTTOMLEFT", 0, -32)
+    rowSlider:SetWidth(170)
+    rowSlider:SetMinMaxValues(1, #HOT_SPELLS)
+    rowSlider:SetValueStep(1)
+    rowSlider:SetObeyStepOnDrag(true)
+    local rwName = rowSlider:GetName()
+    _G[rwName .. "Low"]:SetText("1")
+    _G[rwName .. "High"]:SetText(tostring(#HOT_SPELLS))
+    local function SetRowText(v)
+        _G[rwName .. "Text"]:SetText("Max " .. v .. (v == 1 and " buff per row" or " buffs per row"))
+    end
+    rowSlider:SetValue(db.maxPerRow or #HOT_SPELLS)
+    SetRowText(db.maxPerRow or #HOT_SPELLS)
+    rowSlider:SetScript("OnValueChanged", function(self, value)
+        value = math.floor(value + 0.5)
+        db.maxPerRow = value
+        SetRowText(value)
+        LayoutHots()
+        frame.dirty = true
+    end)
+
     -- Trackable buffs: all buffs appear; click to toggle (colored = on). Buffs you
     -- don't currently know can still be toggled, but won't show on the frame.
     local trackLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    trackLabel:SetPoint("TOPLEFT", scaleSlider, "BOTTOMLEFT", -4, -24)
+    trackLabel:SetPoint("TOPLEFT", rowSlider, "BOTTOMLEFT", -4, -24)
     trackLabel:SetText("Trackable buffs:")
     f.trackAnchor = trackLabel
 
