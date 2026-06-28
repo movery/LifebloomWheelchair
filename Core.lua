@@ -20,13 +20,22 @@ local BUILTIN_SOUNDS = {
 
 -- Tracked HoTs, in display order (left -> right). Matched by spellID so that
 -- Rejuvenation (774) and Rejuvenation (Germination) (155777) light separately.
+-- knownVia: optional spellID used for the "do I know this?" check when it differs
+-- from the aura's spellID. Germination's aura (155777) is granted by the talent
+-- spell 155675, so we detect knowledge via the talent, not the aura.
 local HOT_SPELLS = {
     { name = "Lifebloom",                  spellID = 33763,  fallbackIcon = 134206 },
     { name = "Regrowth",                   spellID = 8936,   fallbackIcon = 136085 },
     { name = "Rejuvenation",               spellID = 774,    fallbackIcon = 136081 },
-    { name = "Rejuvenation (Germination)", spellID = 155777, fallbackIcon = 136081 },
+    { name = "Rejuvenation (Germination)", spellID = 155777, fallbackIcon = 136081, knownVia = 155675 },
     { name = "Wild Growth",                spellID = 48438,  fallbackIcon = 236153 },
 }
+
+-- aura spellID -> spellID to test for knowledge (defaults to the aura's own ID).
+local KNOWN_CHECK = {}
+for _, info in ipairs(HOT_SPELLS) do
+    KNOWN_CHECK[info.spellID] = info.knownVia or info.spellID
+end
 
 local ICON_SIZE      = 32
 local ICON_SPACING   = 4
@@ -72,6 +81,8 @@ local debugOn        -- /lbw debug: print when the alert fires
 -- ============================================================
 -- Helpers
 -- ============================================================
+local RESTO_DRUID_SPEC_ID = 105
+
 local cachedUnits = {}
 local function RebuildUnitsCache()
     wipe(cachedUnits)
@@ -81,6 +92,47 @@ local function RebuildUnitsCache()
     elseif IsInGroup() then
         for i = 1, 4 do cachedUnits[#cachedUnits + 1] = "party" .. i end
     end
+end
+
+-- The addon only runs for a Restoration Druid.
+local function IsRestoDruid()
+    if select(2, UnitClass("player")) ~= "DRUID" then return false end
+    local spec = GetSpecialization and GetSpecialization()
+    return spec ~= nil and GetSpecializationInfo(spec) == RESTO_DRUID_SPEC_ID
+end
+
+-- spellID -> true for spells granted by a currently-selected talent. Germination
+-- (155777) is a talent node, not a learnable spell, so IsPlayerSpell can't see it;
+-- we scan the active trait config instead.
+local talentedSpells = {}
+local function RefreshTalentCache()
+    wipe(talentedSpells)
+    if not (C_ClassTalents and C_Traits) then return end
+    local configID = C_ClassTalents.GetActiveConfigID()
+    if not configID then return end
+    local cfg = C_Traits.GetConfigInfo(configID)
+    if not (cfg and cfg.treeIDs) then return end
+    for _, treeID in ipairs(cfg.treeIDs) do
+        for _, nodeID in ipairs(C_Traits.GetTreeNodes(treeID)) do
+            local node = C_Traits.GetNodeInfo(configID, nodeID)
+            if node and node.activeEntry and (node.activeRank or 0) > 0 then
+                local entry = C_Traits.GetEntryInfo(configID, node.activeEntry.entryID)
+                local def = entry and entry.definitionID
+                    and C_Traits.GetDefinitionInfo(entry.definitionID)
+                if def and def.spellID then
+                    talentedSpells[def.spellID] = true
+                end
+            end
+        end
+    end
+end
+
+-- True if the player knows / is talented for a HoT (e.g. Germination, Wild Growth).
+-- Some auras (Germination) are granted by a talent whose spellID differs from the
+-- aura's; KNOWN_CHECK maps the aura ID to the spellID we actually test.
+local function HotKnown(spellID)
+    local checkID = KNOWN_CHECK[spellID] or spellID
+    return (IsPlayerSpell(checkID) or IsSpellKnown(checkID) or talentedSpells[checkID]) and true or false
 end
 
 -- In 12.0, aura fields (spellId, duration, expirationTime, icon, sourceUnit, ...)
@@ -217,8 +269,10 @@ local function HotRedThreshold(index)
     return db.redThreshold or 4
 end
 
--- Lifebloom is always tracked; the others default to tracked unless toggled off.
+-- A HoT is tracked only if the player knows it. Lifebloom is always on once known;
+-- the others default on unless toggled off in the pane.
 local function IsTracked(spellID)
+    if not HotKnown(spellID) then return false end
     if spellID == LIFEBLOOM_SPELL_ID then return true end
     return db.trackHot[spellID] ~= false
 end
@@ -344,6 +398,19 @@ local function ApplyScale()
     frame:SetScale(db.scale or 1.0)
 end
 
+-- Enable (show + watch) only for a Resto Druid; otherwise hide entirely.
+-- Spec/talent changes happen out of combat, so the secure calls are safe here.
+local function UpdateEnabled()
+    if not frame or InCombatLockdown() then return end
+    if IsRestoDruid() then
+        RegisterUnitWatch(frame)
+    else
+        UnregisterUnitWatch(frame)
+        LCG.PixelGlow_Stop(frame, GLOW_KEY)
+        frame:Hide()
+    end
+end
+
 local function RestorePosition()
     frame:ClearAllPoints()
     local p = db.pos
@@ -366,6 +433,34 @@ local function MakeCheck(parent, label, x, y, getter, onClick)
     fs:SetText(label)
     cb:SetScript("OnClick", function(self) onClick(self:GetChecked() and true or false) end)
     return cb
+end
+
+-- Trackable-buffs pane: every buff is shown so any can be marked trackable, even
+-- ones the player doesn't currently know. Coloring conveys three states:
+--   not selected            -> desaturated, dark gray
+--   selected and known      -> full color (will appear on the frame)
+--   selected but not known  -> colored but dimmed (won't appear on the frame)
+local trackButtons = {}
+local function RefreshTrackPane()
+    if not configFrame then return end
+    local prev
+    for _, btn in ipairs(trackButtons) do
+        btn:ClearAllPoints()
+        if not prev then
+            btn:SetPoint("TOPLEFT", configFrame.trackAnchor, "BOTTOMLEFT", 4, -6)
+        else
+            btn:SetPoint("LEFT", prev, "RIGHT", 10, 0)
+        end
+        btn:Show()
+        if db.trackHot[btn.spellID] == false then
+            btn.tex:SetDesaturated(true); btn.tex:SetVertexColor(0.4, 0.4, 0.4)
+        elseif HotKnown(btn.spellID) then
+            btn.tex:SetDesaturated(false); btn.tex:SetVertexColor(1, 1, 1)
+        else
+            btn.tex:SetDesaturated(false); btn.tex:SetVertexColor(0.7, 0.7, 0.7)
+        end
+        prev = btn
+    end
 end
 
 local function BuildConfig()
@@ -515,36 +610,27 @@ local function BuildConfig()
         ApplyScale()
     end)
 
-    -- Trackable buffs: click an icon to toggle it (colored = tracked, grey = off)
+    -- Trackable buffs: all buffs appear; click to toggle (colored = on). Buffs you
+    -- don't currently know can still be toggled, but won't show on the frame.
     local trackLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     trackLabel:SetPoint("TOPLEFT", scaleSlider, "BOTTOMLEFT", -4, -24)
     trackLabel:SetText("Trackable buffs:")
+    f.trackAnchor = trackLabel
 
-    local prevBtn
+    wipe(trackButtons)
     for i = 2, #HOT_SPELLS do  -- skip Lifebloom (always tracked)
         local info = HOT_SPELLS[i]
         local btn = CreateFrame("Button", nil, f)
         btn:SetSize(30, 30)
-        if not prevBtn then
-            btn:SetPoint("TOPLEFT", trackLabel, "BOTTOMLEFT", 4, -6)
-        else
-            btn:SetPoint("LEFT", prevBtn, "RIGHT", 10, 0)
-        end
+        btn.spellID = info.spellID
         btn.tex = btn:CreateTexture(nil, "ARTWORK")
         btn.tex:SetAllPoints()
         btn.tex:SetTexture(info.icon)
         btn.tex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
         btn:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
-        local function refresh()
-            if IsTracked(info.spellID) then
-                btn.tex:SetDesaturated(false); btn.tex:SetVertexColor(1, 1, 1)
-            else
-                btn.tex:SetDesaturated(true); btn.tex:SetVertexColor(0.4, 0.4, 0.4)
-            end
-        end
         btn:SetScript("OnClick", function()
-            db.trackHot[info.spellID] = not IsTracked(info.spellID)
-            refresh()
+            db.trackHot[info.spellID] = (db.trackHot[info.spellID] == false)
+            RefreshTrackPane()
             LayoutHots()
             frame.dirty = true
         end)
@@ -554,12 +640,13 @@ local function BuildConfig()
             GameTooltip:Show()
         end)
         btn:SetScript("OnLeave", function() GameTooltip:Hide() end)
-        refresh()
-        prevBtn = btn
+        trackButtons[#trackButtons + 1] = btn
     end
 
-    f:Hide()
     configFrame = f
+    f:SetScript("OnShow", RefreshTrackPane)
+    RefreshTrackPane()
+    f:Hide()
     return f
 end
 
@@ -609,7 +696,7 @@ local function CreateMainFrame()
     frame:SetAttribute("type1", "target")
     frame:SetAttribute("type2", "togglemenu")
     frame:SetAttribute("unit", "player")
-    RegisterUnitWatch(frame)
+    -- RegisterUnitWatch is handled by UpdateEnabled (spec-gated)
 
     -- Clique / click-cast registration
     ClickCastFrames = ClickCastFrames or {}
@@ -680,6 +767,7 @@ local function Initialize()
     db.trackHot = db.trackHot or {}  -- spellID -> false when disabled (default tracked)
 
     ResolveSpellData()
+    RefreshTalentCache()
 
     CreateMainFrame()
     RebuildUnitsCache()
@@ -687,6 +775,7 @@ local function Initialize()
     RestorePosition()
     ApplyLock()
     ApplyWatchedUnit()
+    UpdateEnabled()
     frame.dirty = true
 
     manager = CreateFrame("Frame")
@@ -695,18 +784,33 @@ local function Initialize()
     manager:RegisterEvent("PLAYER_REGEN_ENABLED")
     manager:RegisterEvent("PLAYER_REGEN_DISABLED")
     manager:RegisterEvent("UNIT_AURA")
+    manager:RegisterEvent("PLAYER_SPECIALIZATION_CHANGED")
+    manager:RegisterEvent("PLAYER_TALENT_UPDATE")
+    manager:RegisterEvent("TRAIT_CONFIG_UPDATED")
     manager:SetScript("OnEvent", function(self, event)
         if event == "UNIT_AURA" or event == "PLAYER_REGEN_DISABLED" then
             frame.dirty = true
         elseif event == "PLAYER_REGEN_ENABLED" then
             if pendingUnit then ApplyWatchedUnit() end
+            UpdateEnabled()
             LayoutHots()  -- apply any width change deferred during combat
+            frame.dirty = true
+        elseif event == "PLAYER_SPECIALIZATION_CHANGED" or event == "PLAYER_TALENT_UPDATE"
+            or event == "TRAIT_CONFIG_UPDATED" then
+            -- spec or talents changed: re-gate the addon and which buffs are known
+            RefreshTalentCache()
+            UpdateEnabled()
+            LayoutHots()
+            RefreshTrackPane()
             frame.dirty = true
         else -- GROUP_ROSTER_UPDATE / PLAYER_ENTERING_WORLD
             if not LSM then LSM = LibStub("LibSharedMedia-3.0", true) end
             ResolveSpellData() -- fill any names that weren't ready at load
+            RefreshTalentCache()
             RebuildUnitsCache()
             ApplyWatchedUnit()
+            UpdateEnabled()
+            LayoutHots()
             frame.dirty = true
         end
     end)
